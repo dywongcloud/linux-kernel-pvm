@@ -1,3 +1,61 @@
+**FSGSBase Alternative for PVM and Firecracker usecases on virtualized infrastructure **
+This trick works because `SWAPGS` is natively available on every 64-bit x86 processor, and writing to the Model-Specific Register (MSR) works seamlessly in Host Ring 0 (kernel space). [[1](https://wiki.osdev.org/SWAPGS), [2](https://www.felixcloutier.com/x86/swapgs), [3](https://forum.osdev.org/viewtopic.php?t=32509), [4](https://www.helpnetsecurity.com/2019/08/07/swapgs-attack/)]
+
+By gating this workaround behind the Linux kernel's `ALTERNATIVE` macro system, your code will dynamically patch itself at boot time. This keeps the ultra-fast `WRGSBASE` path active on newer CPUs while dropping back to the MSR approach on older hardware.
+
+* * * * *
+If the host CPU does not support `FSGSBASE`, you cannot directly edit the active `GS` base register without a performance penalty. However, you can manipulate the *shadow* (inactive) GS base instead: [[1](https://docs.kernel.org/arch/x86/x86_64/fsgs.html), [2](https://www.felixcloutier.com/x86/swapgs)]
+
+1.  Write to the Shadow Register: You use the `WRMSR` instruction to write the guest's GS base into the `MSR_KERNEL_GS_BASE` (register `0xC0000102`).
+2.  Execute `SWAPGS`: The `SWAPGS` instruction swaps the current active GS base with the value inside `MSR_KERNEL_GS_BASE`.
+3.  The Result: The guest GS base is now active, and the old host GS base is safely tucked away in the shadow register. [[1](https://wiki.osdev.org/SWAPGS), [2](https://www.felixcloutier.com/x86/swapgs), [3](https://en.wikipedia.org/wiki/SWAPGS_(security_vulnerability)), [4](https://stackoverflow.com/questions/62546189/where-i-should-use-swapgs-instruction)]
+
+# Implementing with `ALTERNATIVE` Gating
+
+To prevent this slower sequence from harming performance on newer CPUs, you can configure a boot-time code patch. In the Linux kernel, the implementation looks like this:
+
+```C
+/*
+
+ * Fast path: Used if X86_FEATURE_FSGSBASE is present.
+
+ * Slow path: Used if the feature is missing.
+
+ */
+
+alternative_asm(
+
+    /* ---- FAST PATH (FSGSBASE Hosts) ---- */
+
+    "wrgsbase %0", 
+
+    /* ---- SLOW PATH (Fallback Hosts) ---- */
+
+    "movl $0xC0000102, %%ecx\n\t"  /* Load MSR_KERNEL_GS_BASE into ECX */
+
+    "movq %0, %%rax\n\t"           /* Load lower 32-bits of base into EAX */
+
+    "movq %0, %%rdx\n\t"           
+
+    "shrq $32, %%rdx\n\t"          /* Load upper 32-bits of base into EDX */
+
+    "wrmsr\n\t"                    /* Write guest base to shadow register */
+
+    "swapgs",                      /* Swap shadow and active GS bases */
+
+    X86_FEATURE_FSGSBASE           /* The CPU feature flag to check */
+
+);
+
+*/
+```
+
+Crucial Caveats & Hazards
+
+-   Spectre v1 / SWAPGS Vulnerability: Be aware that using speculation barriers is critical here. Because `SWAPGS` was the centerpiece of severe speculative execution side-channel attacks, you must place an `LFENCE` instruction immediately after a conditional `SWAPGS` block to prevent malicious leak hazards. [[1](https://lwn.net/Articles/799180/), [2](https://techxplore.com/news/2019-08-microsoft-patch-eases-jitters-swapgs.html)]
+-   Host Interruption Risks: If an interrupt or exception hits the CPU *right* after your manual `SWAPGS`, the kernel's trap handler will execute its own `SWAPGS` assuming it came from user space. This will accidentally swap the guest state back out and corrupt host memory. You must ensure interrupts are deeply disabled (`cli`) during this dance.
+-   The Cost of `WRMSR`: The fallback path will be significantly slower. A standard `WRMSR` execution takes anywhere from 40 to 100+ CPU cycles, compared to just a handful of cycles for `WRGSBASE`.
+
 Linux kernel
 ============
 
@@ -16,3 +74,4 @@ several of them using the Restructured Text markup notation.
 Please read the Documentation/process/changes.rst file, as it contains the
 requirements for building and running the kernel, and information about
 the problems which may result by upgrading your kernel.
+
